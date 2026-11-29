@@ -44,6 +44,9 @@ internal ref struct XmlParserInternal
     // For a string input, the content in progress is the slice of the input at _sliceStart, until a character differs from the input.
     private int _sliceStart;
     private int _sliceLength;
+    private string _contentEnd;
+    // For a string input, the text that ends the content that the buffer copies now, else null.
+    private string? _copyEnd;
 
     public XmlParserInternal(ref THandler handler, ref TCharProvider stream, XmlParserOptions options)
     {
@@ -51,6 +54,7 @@ internal ref struct XmlParserInternal
         _stream = ref stream;
         _buffer = ArrayPool<char>.Shared.Rent(128);
         _sliceStart = -1;
+        _contentEnd = "<";
         _column = -1;
         _isInProlog = true;
         _ignoreDtd = options.IgnoreDtd;
@@ -80,7 +84,7 @@ internal ref struct XmlParserInternal
 
     private void ParseImpl()
     {
-        StartContent();
+        StartContent("<");
         while (true)
         {
             if (Vector128.IsHardwareAccelerated)
@@ -159,7 +163,7 @@ internal ref struct XmlParserInternal
 
                     _contentLine = _line;
                     _contentColumn = _column + 1;
-                    StartContent();
+                    StartContent("<");
 
                     break;
                 case '&':
@@ -447,7 +451,7 @@ internal ref struct XmlParserInternal
 
         var startChar = c;
         int startIndex = _length;
-        StartContent();
+        StartContent(startChar == '"' ? "\"" : "'");
 
         if (Vector256.IsHardwareAccelerated)
         {
@@ -1147,7 +1151,7 @@ internal ref struct XmlParserInternal
 
         int startLine = _line;
         int startColumn = _column + 1;
-        StartContent();
+        StartContent("]]>");
 
         while (true)
         {
@@ -1246,7 +1250,7 @@ internal ref struct XmlParserInternal
 
         int startLine = _line;
         int startColumn = _column + 1;
-        StartContent();
+        StartContent("-->");
 
         while (true)
         {
@@ -1379,7 +1383,7 @@ internal ref struct XmlParserInternal
         if (reportInstruction)
         {
             // The data starts at the character that the caller already read.
-            StartContent(1);
+            StartContent("?>", 1);
         }
 
         if (c == '?')
@@ -1606,6 +1610,33 @@ internal ref struct XmlParserInternal
         _buffer = newBuffer;
     }
 
+    /// <summary>
+    /// Makes the buffer hold <paramref name="minSizeAdd"/> more characters.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void Grow(int minSizeAdd)
+    {
+        if (_copyEnd is null || !_stream.TryGetText(out var text, out var index))
+        {
+            Resize(minSizeAdd);
+            return;
+        }
+
+        // The buffer copies a content of a string input. A reference or a normalized line end is never longer
+        // in the content than in the input, so the rest of the input up to the end of the content gives the length to reserve.
+        // The parser can have read the start of the end, for example "]]" of "]]>", so the search starts before the current position.
+        // A few characters that the parser already read can still wait to be appended, for example the low surrogate of a character reference.
+        const int readNotAppended = 16;
+        var copyEnd = _copyEnd;
+        var searchStart = Math.Max(0, index - (copyEnd.Length - 1));
+        var endIndex = text.AsSpan(searchStart).IndexOf(copyEnd.AsSpan());
+        var restLength = endIndex < 0 ? text.Length - index : Math.Max(0, searchStart + endIndex - index);
+
+        // Rent the buffer from the pool, so that a later parse can reuse it.
+        var capacity = (long)_length + minSizeAdd + restLength + readNotAppended;
+        Resize((int)Math.Min(Math.Max(capacity - _buffer.Length, minSizeAdd), Array.MaxLength - _buffer.Length));
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void AppendCharacter(char c)
     {
@@ -1626,7 +1657,7 @@ internal ref struct XmlParserInternal
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void AppendCharacterAfterResize(char c)
     {
-        Resize();
+        Grow(1);
         _buffer[_length++] = c;
     }
 
@@ -1682,7 +1713,7 @@ internal ref struct XmlParserInternal
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void AppendCharactersAfterResize(Vector128<ushort> span)
     {
-        Resize(Vector128<ushort>.Count);
+        Grow(Vector128<ushort>.Count);
         span.CopyTo(MemoryMarshal.Cast<char, ushort>(_buffer.AsSpan(_length, Vector128<ushort>.Count)));
         _length += Vector128<ushort>.Count;
     }
@@ -1708,7 +1739,7 @@ internal ref struct XmlParserInternal
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void AppendCharactersAfterResize(Vector256<ushort> span)
     {
-        Resize(Vector256<ushort>.Count);
+        Grow(Vector256<ushort>.Count);
         span.CopyTo(MemoryMarshal.Cast<char, ushort>(_buffer.AsSpan(_length, Vector256<ushort>.Count)));
         _length += Vector256<ushort>.Count;
     }
@@ -1718,6 +1749,7 @@ internal ref struct XmlParserInternal
     {
         _length = _lastNameStackIndex;
         _sliceStart = -1;
+        _copyEnd = null;
     }
 
     private void FlushCharacterBuffer()
@@ -1750,20 +1782,24 @@ internal ref struct XmlParserInternal
             _handler.OnText(text, _contentLine, _contentColumn);
             _length = lastNameStackIndex;
         }
+
+        _copyEnd = null;
     }
 
     /// <summary>
     /// Starts a content (text, CDATA, comment, attribute value or processing instruction data) at the next character to read,
     /// or <paramref name="charsBack"/> characters before it. For a string input, the content stays a slice of the input
     /// until <see cref="AppendContent(char)"/> gets a character that differs from the input.
+    /// <paramref name="end"/> is the text that ends the content in the input.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void StartContent(int charsBack = 0)
+    private void StartContent(string end, int charsBack = 0)
     {
         if (_stream.TryGetText(out _, out var index))
         {
             _sliceStart = index - charsBack;
             _sliceLength = 0;
+            _contentEnd = end;
         }
     }
 
@@ -1825,9 +1861,10 @@ internal ref struct XmlParserInternal
     {
         var slice = text.AsSpan(_sliceStart, _sliceLength);
         _sliceStart = -1;
+        _copyEnd = _contentEnd;
         if (_length + slice.Length > _buffer.Length)
         {
-            Resize(slice.Length);
+            Grow(slice.Length);
         }
 
         slice.CopyTo(_buffer.AsSpan(_length));
@@ -1840,6 +1877,7 @@ internal ref struct XmlParserInternal
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private ReadOnlySpan<char> GetContentSpan(int index)
     {
+        _copyEnd = null;
         if (_stream.TryGetText(out var text, out _) && _sliceStart >= 0)
         {
             Debug.Assert(_length == index);
