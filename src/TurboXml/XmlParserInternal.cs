@@ -938,10 +938,9 @@ internal ref struct XmlParserInternal
                         ThrowInvalidXml(XmlThrow.InvalidDocumentTypeDeclaration);
 
                     return;
-                case '\'':
-                case '"':
-                    ParseDtdLiteral(ref c, false);
-                    goto ProcessCharacter;
+                case '%':
+                    ParseDtdParameterEntityReference();
+                    break;
                 case '<':
                     c = ReadNext();
                     if (c == '!')
@@ -953,6 +952,7 @@ internal ref struct XmlParserInternal
                         }
                         else
                         {
+                            ExpectDtdMarkupDeclarationKeyword(ref c);
                             ParseDtdMarkupDeclaration(ref c);
                         }
                     }
@@ -984,24 +984,62 @@ internal ref struct XmlParserInternal
                     }
 
                     break;
+                case ' ':
+                case '\t':
+                    break;
                 default:
-                    if (XmlChar.IsChar(c))
-                    {
-                        break;
-                    }
-
-                    if (char.IsHighSurrogate(c))
-                    {
-                        ReadLowSurrogate();
-                        break;
-                    }
-
+                    // [28b] intSubset ::= (markupdecl | DeclSep)*, where DeclSep ::= PEReference | S
                     ThrowInvalidXml(XmlThrow.InvalidDocumentTypeDeclaration);
                     break;
             }
 
             c = ReadNext();
         }
+    }
+
+    private void ParseDtdParameterEntityReference()
+    {
+        // [69] PEReference ::= '%' Name ';'
+        var c = ReadNext();
+        if (!TryParseName(ref c))
+            ThrowInvalidXml(XmlThrow.InvalidDocumentTypeDeclaration);
+
+        ClearCharacterBuffer();
+        if (c != ';')
+            ThrowInvalidXml(XmlThrow.InvalidDocumentTypeDeclaration);
+    }
+
+    private void ExpectDtdMarkupDeclarationKeyword(ref char c)
+    {
+        // [29] markupdecl ::= elementdecl | AttlistDecl | EntityDecl | NotationDecl | PI | Comment
+        // Each declaration starts with its keyword followed by a whitespace.
+        switch (c)
+        {
+            case 'E':
+                c = ReadNext();
+                if (c == 'L')
+                {
+                    ExpectDtdKeyword("LEMENT", ref c);
+                }
+                else
+                {
+                    ExpectDtdKeyword("NTITY", ref c);
+                }
+
+                break;
+            case 'A':
+                ExpectDtdKeyword("ATTLIST", ref c);
+                break;
+            case 'N':
+                ExpectDtdKeyword("NOTATION", ref c);
+                break;
+            default:
+                ThrowInvalidXml(XmlThrow.InvalidDocumentTypeDeclaration);
+                break;
+        }
+
+        if (!XmlChar.IsWhiteSpace(c))
+            ThrowInvalidXml(XmlThrow.InvalidDocumentTypeDeclaration);
     }
 
     private void ParseDtdMarkupDeclaration(ref char c)

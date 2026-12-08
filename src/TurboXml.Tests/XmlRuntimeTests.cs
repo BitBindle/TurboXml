@@ -224,6 +224,70 @@ public class XmlRuntimeTests
     }
 
     [TestMethod]
+    public void TestMalformedInternalSubsetsAreRejectedWhenIgnored()
+    {
+        // [28b] intSubset ::= (markupdecl | DeclSep)*, where DeclSep ::= PEReference | S
+        var options = new XmlParserOptions { IgnoreDtd = true };
+        var internalSubsets = new[]
+        {
+            "[ text ]",
+            "[😀]",
+            "[\"literal\"]",
+            "['literal']",
+            "[<!>]",
+            "[<!foo>]",
+            "[<!element root ANY>]",
+            "[<!ELEMENTS root ANY>]",
+            "[<!ELEMENT>]",
+            "[<![CDATA[x]]>]",
+            "[<![INCLUDE[<!ELEMENT root ANY>]]>]",
+            "[%>]",
+            "[%pe]",
+            "[% pe;]",
+        };
+
+        foreach (var internalSubset in internalSubsets)
+        {
+            var xml = $"<!DOCTYPE root {internalSubset}><root/>";
+            var expected = "Error(Invalid document type declaration)";
+            Assert.AreEqual(expected, ParseEvents(xml, options), internalSubset);
+            Assert.AreEqual(expected, ParseStreamEvents(xml, options), internalSubset);
+        }
+    }
+
+    [TestMethod]
+    public void TestLegalInternalSubsetsAreIgnored()
+    {
+        var options = new XmlParserOptions { IgnoreDtd = true };
+        var internalSubsets = new[]
+        {
+            "[]",
+            "[ \t\r\n ]",
+            "[%pe;]",
+            "[ %pe; %other.pe; ]",
+            "[<!ELEMENT root ANY>]",
+            "[<!ELEMENT\troot ANY>]",
+            "[<!ATTLIST root id ID #IMPLIED>]",
+            "[<!ENTITY value \"]>\">]",
+            "[<!ENTITY % pe '<!ELEMENT root ANY>'>%pe;]",
+            "[<!NOTATION gif SYSTEM \"image/gif\">]",
+            "[\r\n<!ELEMENT root ANY>\r\n<!-- comment -->\r\n<?pi data?>\r\n]",
+        };
+        var expected = NormalizeNewLines(
+            """
+            BeginTag(root)
+            EndTagEmpty
+            """);
+
+        foreach (var internalSubset in internalSubsets)
+        {
+            var xml = $"<!DOCTYPE root {internalSubset}><root/>";
+            Assert.AreEqual(expected, ParseEvents(xml, options), internalSubset);
+            Assert.AreEqual(expected, ParseStreamEvents(xml, options), internalSubset);
+        }
+    }
+
+    [TestMethod]
     public void TestXmlDeclarationMustRemainFirstAfterProcessingInstruction()
     {
         var xml = """<?xpacket begin="id"?><?xml version="1.0"?><root/>""";
